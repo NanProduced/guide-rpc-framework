@@ -1,6 +1,8 @@
 package github.javaguide.registry.zk.util;
 
 import github.javaguide.enums.RpcConfigEnum;
+import github.javaguide.enums.RpcErrorMessageEnum;
+import github.javaguide.exception.RpcException;
 import github.javaguide.utils.PropertiesFileUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.curator.RetryPolicy;
@@ -8,11 +10,13 @@ import org.apache.curator.framework.CuratorFramework;
 import org.apache.curator.framework.CuratorFrameworkFactory;
 import org.apache.curator.framework.imps.CuratorFrameworkState;
 import org.apache.curator.framework.recipes.cache.PathChildrenCache;
+import org.apache.curator.framework.recipes.cache.PathChildrenCacheEvent;
 import org.apache.curator.framework.recipes.cache.PathChildrenCacheListener;
 import org.apache.curator.retry.ExponentialBackoffRetry;
 import org.apache.zookeeper.CreateMode;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -34,6 +38,7 @@ public final class CuratorUtils {
     public static final String ZK_REGISTER_ROOT_PATH = "/my-rpc";
     private static final Map<String, List<String>> SERVICE_ADDRESS_MAP = new ConcurrentHashMap<>();
     private static final Set<String> REGISTERED_PATH_SET = ConcurrentHashMap.newKeySet();
+    private static final Set<String> WATCHER_REGISTERED_SET = ConcurrentHashMap.newKeySet();
     private static CuratorFramework zkClient;
     private static final String DEFAULT_ZOOKEEPER_ADDRESS = "127.0.0.1:2181";
 
@@ -65,21 +70,39 @@ public final class CuratorUtils {
      *
      * @param rpcServiceName rpc service name eg:github.javaguide.HelloServicetest2version1
      * @return All child nodes under the specified node
+     * @throws RpcException when service not found or get children nodes failed
      */
     public static List<String> getChildrenNodes(CuratorFramework zkClient, String rpcServiceName) {
+        // 先从缓存获取，但缓存可能为空列表，需要检查
         if (SERVICE_ADDRESS_MAP.containsKey(rpcServiceName)) {
-            return SERVICE_ADDRESS_MAP.get(rpcServiceName);
+            List<String> cached = SERVICE_ADDRESS_MAP.get(rpcServiceName);
+            // 缓存为空列表时，尝试重新从ZK获取
+            if (cached != null && !cached.isEmpty()) {
+                return cached;
+            }
         }
-        List<String> result = null;
+        
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
         try {
-            result = zkClient.getChildren().forPath(servicePath);
+            // 确保路径存在
+            if (zkClient.checkExists().forPath(servicePath) == null) {
+                throw new RpcException(RpcErrorMessageEnum.SERVICE_CAN_NOT_BE_FOUND, rpcServiceName);
+            }
+            
+            List<String> result = zkClient.getChildren().forPath(servicePath);
+            // 如果结果为空，返回空列表而不是null，并确保watcher已注册
+            if (result == null) {
+                result = new ArrayList<>();
+            }
             SERVICE_ADDRESS_MAP.put(rpcServiceName, result);
             registerWatcher(rpcServiceName, zkClient);
+            return result;
+        } catch (RpcException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("get children nodes for path [{}] fail", servicePath);
+            log.error("get children nodes for path [{}] fail", servicePath, e);
+            throw new RpcException(RpcErrorMessageEnum.SERVICE_CAN_NOT_BE_FOUND, rpcServiceName);
         }
-        return result;
     }
 
     /**
@@ -127,18 +150,48 @@ public final class CuratorUtils {
 
     /**
      * Registers to listen for changes to the specified node
+     * 使用去重机制避免重复注册watcher
      *
      * @param rpcServiceName rpc service name eg:github.javaguide.HelloServicetest2version
      */
     private static void registerWatcher(String rpcServiceName, CuratorFramework zkClient) throws Exception {
+        // 防止重复注册watcher
+        if (WATCHER_REGISTERED_SET.contains(rpcServiceName)) {
+            return;
+        }
+        
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
         PathChildrenCache pathChildrenCache = new PathChildrenCache(zkClient, servicePath, true);
         PathChildrenCacheListener pathChildrenCacheListener = (curatorFramework, pathChildrenCacheEvent) -> {
-            List<String> serviceAddresses = curatorFramework.getChildren().forPath(servicePath);
-            SERVICE_ADDRESS_MAP.put(rpcServiceName, serviceAddresses);
+            // 处理所有类型的子节点变更事件
+            PathChildrenCacheEvent.Type eventType = pathChildrenCacheEvent.getType();
+            if (eventType == PathChildrenCacheEvent.Type.CHILD_ADDED ||
+                eventType == PathChildrenCacheEvent.Type.CHILD_REMOVED ||
+                eventType == PathChildrenCacheEvent.Type.CHILD_UPDATED ||
+                eventType == PathChildrenCacheEvent.Type.CONNECTION_RECONNECTED) {
+                try {
+                    List<String> serviceAddresses = curatorFramework.getChildren().forPath(servicePath);
+                    if (serviceAddresses == null) {
+                        serviceAddresses = new ArrayList<>();
+                    }
+                    SERVICE_ADDRESS_MAP.put(rpcServiceName, serviceAddresses);
+                    log.info("Service address cache updated for [{}], current addresses: {}", rpcServiceName, serviceAddresses);
+                } catch (Exception e) {
+                    log.error("Failed to update service address cache for [{}]", rpcServiceName, e);
+                    // 发生异常时清空缓存，强制下次重新获取
+                    SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+                }
+            } else if (eventType == PathChildrenCacheEvent.Type.CONNECTION_SUSPENDED ||
+                       eventType == PathChildrenCacheEvent.Type.CONNECTION_LOST) {
+                // 连接断开时清空缓存，避免使用失效节点
+                log.warn("ZK connection lost/suspended for [{}], clearing cache", rpcServiceName);
+                SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+            }
         };
         pathChildrenCache.getListenable().addListener(pathChildrenCacheListener);
-        pathChildrenCache.start();
+        pathChildrenCache.start(PathChildrenCache.StartMode.BUILD_INITIAL_CACHE);
+        WATCHER_REGISTERED_SET.add(rpcServiceName);
+        log.info("Successfully registered watcher for service [{}]", rpcServiceName);
     }
     /**
      * 创建临时结点
@@ -161,6 +214,38 @@ public final class CuratorUtils {
             zkClient.delete().deletingChildrenIfNeeded().forPath(path);
         } catch (Exception e) {
             log.error("删除临时结点：{}失败", path);
+        }
+    }
+
+    /**
+     * 刷新指定服务的地址缓存，强制从ZK重新获取
+     * 在连接失败或发现失效节点时调用
+     *
+     * @param rpcServiceName rpc service name
+     * @return 刷新后的服务地址列表
+     * @throws RpcException when service not found
+     */
+    public static List<String> refreshServiceCache(String rpcServiceName) {
+        log.info("Refreshing service cache for [{}]", rpcServiceName);
+        // 先清除缓存
+        SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+        // 重新从ZK获取
+        CuratorFramework zkClient = getZkClient();
+        return getChildrenNodes(zkClient, rpcServiceName);
+    }
+
+    /**
+     * 从缓存中移除指定地址
+     * 当连接失败时调用，避免后续请求继续使用失效地址
+     *
+     * @param rpcServiceName rpc service name
+     * @param address 要移除的地址，格式：host:port
+     */
+    public static void removeServiceAddress(String rpcServiceName, String address) {
+        List<String> addresses = SERVICE_ADDRESS_MAP.get(rpcServiceName);
+        if (addresses != null) {
+            addresses.remove(address);
+            log.info("Removed address [{}] from service [{}] cache, remaining: {}", address, rpcServiceName, addresses);
         }
     }
 }

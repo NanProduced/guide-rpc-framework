@@ -3,6 +3,7 @@ package github.javaguide.remoting.transport.netty.client;
 import github.javaguide.enums.CompressTypeEnum;
 import github.javaguide.enums.SerializationTypeEnum;
 import github.javaguide.factory.SingletonFactory;
+import github.javaguide.registry.zk.ZkServiceDiscoveryImpl;
 import github.javaguide.remoting.constants.RpcConstants;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -81,8 +82,27 @@ public class NettyRpcClientHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         log.error("client catch exception：", cause);
-        cause.printStackTrace();
+        // 标记该连接为失效
+        InetSocketAddress address = (InetSocketAddress) ctx.channel().remoteAddress();
+        if (address != null) {
+            // 从channelProvider中移除
+            ChannelProvider channelProvider = SingletonFactory.getInstance(ChannelProvider.class);
+            channelProvider.remove(address);
+        }
         ctx.close();
+    }
+    
+    /**
+     * Called when the channel is inactive (connection closed)
+     */
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        InetSocketAddress address = (InetSocketAddress) ctx.channel().remoteAddress();
+        log.warn("Channel inactive: [{}]", address);
+        // 从channelProvider中移除失效的连接
+        ChannelProvider channelProvider = SingletonFactory.getInstance(ChannelProvider.class);
+        channelProvider.remove(address);
+        ctx.fireChannelInactive();
     }
 
 }
