@@ -34,6 +34,7 @@ public final class CuratorUtils {
     public static final String ZK_REGISTER_ROOT_PATH = "/my-rpc";
     private static final Map<String, List<String>> SERVICE_ADDRESS_MAP = new ConcurrentHashMap<>();
     private static final Set<String> REGISTERED_PATH_SET = ConcurrentHashMap.newKeySet();
+    private static final Set<String> REGISTERED_WATCHER_SET = ConcurrentHashMap.newKeySet();
     private static CuratorFramework zkClient;
     private static final String DEFAULT_ZOOKEEPER_ADDRESS = "127.0.0.1:2181";
 
@@ -67,15 +68,15 @@ public final class CuratorUtils {
      * @return All child nodes under the specified node
      */
     public static List<String> getChildrenNodes(CuratorFramework zkClient, String rpcServiceName) {
-        if (SERVICE_ADDRESS_MAP.containsKey(rpcServiceName)) {
-            return SERVICE_ADDRESS_MAP.get(rpcServiceName);
-        }
-        List<String> result = null;
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
+        List<String> result = null;
         try {
             result = zkClient.getChildren().forPath(servicePath);
             SERVICE_ADDRESS_MAP.put(rpcServiceName, result);
-            registerWatcher(rpcServiceName, zkClient);
+            if (!REGISTERED_WATCHER_SET.contains(rpcServiceName)) {
+                registerWatcher(rpcServiceName, zkClient);
+                REGISTERED_WATCHER_SET.add(rpcServiceName);
+            }
         } catch (Exception e) {
             log.error("get children nodes for path [{}] fail", servicePath);
         }

@@ -27,4 +27,8 @@ public class UnprocessedRequests {
             throw new IllegalStateException();
         }
     }
+
+    public void remove(String requestId) {
+        UNPROCESSED_RESPONSE_FUTURES.remove(requestId);
+    }
 }
