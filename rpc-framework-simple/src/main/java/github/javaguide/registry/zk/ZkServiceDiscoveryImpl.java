@@ -37,12 +37,23 @@ public class ZkServiceDiscoveryImpl implements ServiceDiscovery {
         if (CollectionUtil.isEmpty(serviceUrlList)) {
             throw new RpcException(RpcErrorMessageEnum.SERVICE_CAN_NOT_BE_FOUND, rpcServiceName);
         }
-        // load balancing
         String targetServiceUrl = loadBalance.selectServiceAddress(serviceUrlList, rpcRequest);
+        if (targetServiceUrl == null || targetServiceUrl.isEmpty()) {
+            throw new RpcException(RpcErrorMessageEnum.SERVICE_CAN_NOT_BE_FOUND, 
+                rpcServiceName + " (no available instance after load balancing)");
+        }
         log.info("Successfully found the service address:[{}]", targetServiceUrl);
         String[] socketAddressArray = targetServiceUrl.split(":");
         String host = socketAddressArray[0];
         int port = Integer.parseInt(socketAddressArray[1]);
         return new InetSocketAddress(host, port);
+    }
+
+    public void markAddressFailed(String address) {
+        CuratorUtils.markAddressFailed(address);
+    }
+
+    public void clearFailedAddress(String address) {
+        CuratorUtils.clearFailedAddress(address);
     }
 }
