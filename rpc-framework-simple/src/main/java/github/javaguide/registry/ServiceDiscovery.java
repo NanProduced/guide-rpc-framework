@@ -20,4 +20,20 @@ public interface ServiceDiscovery {
      * @return service address
      */
     InetSocketAddress lookupService(RpcRequest rpcRequest);
+
+    /**
+     * Mark an address as failed (unavailable)
+     *
+     * @param address the failed address in format "host:port"
+     */
+    default void markAddressFailed(String address) {
+    }
+
+    /**
+     * Remove address from failed list
+     *
+     * @param address the address to remove from failed list
+     */
+    default void clearFailedAddress(String address) {
+    }
 }

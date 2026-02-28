@@ -2,8 +2,10 @@ package github.javaguide.remoting.transport.netty.client;
 
 
 import github.javaguide.enums.CompressTypeEnum;
+import github.javaguide.enums.RpcErrorMessageEnum;
 import github.javaguide.enums.SerializationTypeEnum;
 import github.javaguide.enums.ServiceDiscoveryEnum;
+import github.javaguide.exception.RpcException;
 import github.javaguide.extension.ExtensionLoader;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.registry.ServiceDiscovery;
@@ -22,7 +24,6 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.logging.LogLevel;
 import io.netty.handler.logging.LoggingHandler;
 import io.netty.handler.timeout.IdleStateHandler;
-import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
@@ -38,6 +39,7 @@ import java.util.concurrent.TimeUnit;
  */
 @Slf4j
 public final class NettyRpcClient implements RpcRequestTransport {
+    private static final int MAX_RETRY_COUNT = 3;
     private final ServiceDiscovery serviceDiscovery;
     private final UnprocessedRequests unprocessedRequests;
     private final ChannelProvider channelProvider;
@@ -78,52 +80,110 @@ public final class NettyRpcClient implements RpcRequestTransport {
      * @param inetSocketAddress server address
      * @return the channel
      */
-    @SneakyThrows
     public Channel doConnect(InetSocketAddress inetSocketAddress) {
+        String address = inetSocketAddress.getHostString() + ":" + inetSocketAddress.getPort();
         CompletableFuture<Channel> completableFuture = new CompletableFuture<>();
         bootstrap.connect(inetSocketAddress).addListener((ChannelFutureListener) future -> {
             if (future.isSuccess()) {
                 log.info("The client has connected [{}] successful!", inetSocketAddress.toString());
+                serviceDiscovery.clearFailedAddress(address);
                 completableFuture.complete(future.channel());
             } else {
-                throw new IllegalStateException();
+                log.error("Failed to connect to [{}]", inetSocketAddress.toString(), future.cause());
+                serviceDiscovery.markAddressFailed(address);
+                completableFuture.completeExceptionally(
+                    new RpcException(RpcErrorMessageEnum.CLIENT_CONNECT_SERVER_FAILURE, 
+                        inetSocketAddress.toString()));
             }
         });
-        return completableFuture.get();
+        try {
+            return completableFuture.get();
+        } catch (InterruptedException | ExecutionException e) {
+            serviceDiscovery.markAddressFailed(address);
+            throw new RpcException(RpcErrorMessageEnum.CLIENT_CONNECT_SERVER_FAILURE, 
+                inetSocketAddress.toString() + ": " + e.getMessage());
+        }
     }
 
     @Override
     public Object sendRpcRequest(RpcRequest rpcRequest) {
-        CompletableFuture<RpcResponse<Object>> resultFuture = new CompletableFuture<>();
-        // 1. 获取服务的地址
-        InetSocketAddress inetSocketAddress = serviceDiscovery.lookupService(rpcRequest);
-        // 2. 获取channel
-        Channel channel = getChannel(inetSocketAddress);
-        if (channel.isActive()) {
-            // 3.发送请求
-            unprocessedRequests.put(rpcRequest.getRequestId(), resultFuture);
-            RpcMessage rpcMessage = RpcMessage.builder().data(rpcRequest)
-                    .codec(SerializationTypeEnum.HESSIAN.getCode())
-                    .compress(CompressTypeEnum.GZIP.getCode())
-                    .messageType(RpcConstants.REQUEST_TYPE).build();
-            channel.writeAndFlush(rpcMessage).addListener((ChannelFutureListener) future -> {
-                if (future.isSuccess()) {
-                    log.info("client send message: [{}]", rpcMessage);
-                } else {
-                    future.channel().close();
-                    resultFuture.completeExceptionally(future.cause());
-                    log.error("Send failed:", future.cause());
-                }
-            });
-        } else {
-            throw new IllegalStateException();
+        return sendRpcRequestWithRetry(rpcRequest, 0);
+    }
+
+    private Object sendRpcRequestWithRetry(RpcRequest rpcRequest, int retryCount) {
+        if (retryCount >= MAX_RETRY_COUNT) {
+            throw new RpcException(RpcErrorMessageEnum.SERVICE_CAN_NOT_BE_FOUND, 
+                rpcRequest.getRpcServiceName() + " (all instances unavailable after " + MAX_RETRY_COUNT + " retries)");
         }
-        // 4. 得到响应的结果
+        
+        CompletableFuture<RpcResponse<Object>> resultFuture = new CompletableFuture<>();
+        InetSocketAddress inetSocketAddress = serviceDiscovery.lookupService(rpcRequest);
+        String address = inetSocketAddress.getHostString() + ":" + inetSocketAddress.getPort();
+        
+        Channel channel;
+        try {
+            channel = getChannel(inetSocketAddress);
+        } catch (RpcException e) {
+            log.warn("Failed to get channel for [{}], retrying with different instance (attempt {}/{})", 
+                address, retryCount + 1, MAX_RETRY_COUNT);
+            return sendRpcRequestWithRetry(rpcRequest, retryCount + 1);
+        }
+        
+        if (channel == null || !channel.isActive()) {
+            channelProvider.remove(inetSocketAddress);
+            serviceDiscovery.markAddressFailed(address);
+            log.warn("Channel inactive for [{}], retrying with different instance (attempt {}/{})", 
+                address, retryCount + 1, MAX_RETRY_COUNT);
+            return sendRpcRequestWithRetry(rpcRequest, retryCount + 1);
+        }
+        
+        unprocessedRequests.put(rpcRequest.getRequestId(), resultFuture);
+        RpcMessage rpcMessage = RpcMessage.builder().data(rpcRequest)
+                .codec(SerializationTypeEnum.HESSIAN.getCode())
+                .compress(CompressTypeEnum.GZIP.getCode())
+                .messageType(RpcConstants.REQUEST_TYPE).build();
+        
+        final String finalAddress = address;
+        channel.writeAndFlush(rpcMessage).addListener((ChannelFutureListener) future -> {
+            if (future.isSuccess()) {
+                log.info("client send message: [{}]", rpcMessage);
+            } else {
+                future.channel().close();
+                channelProvider.remove(inetSocketAddress);
+                serviceDiscovery.markAddressFailed(finalAddress);
+                resultFuture.completeExceptionally(future.cause());
+                log.error("Send failed:", future.cause());
+            }
+        });
+        
         try {
             return resultFuture.get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new RuntimeException("rpc请求失败," + e.getMessage());
+            channelProvider.remove(inetSocketAddress);
+            serviceDiscovery.markAddressFailed(finalAddress);
+            if (isConnectionRelatedException(e)) {
+                log.warn("Connection error for [{}], retrying with different instance (attempt {}/{})", 
+                    finalAddress, retryCount + 1, MAX_RETRY_COUNT);
+                return sendRpcRequestWithRetry(rpcRequest, retryCount + 1);
+            }
+            throw new RpcException(RpcErrorMessageEnum.SERVICE_INVOCATION_FAILURE, e.getMessage());
         }
+    }
+
+    private boolean isConnectionRelatedException(Exception e) {
+        Throwable cause = e.getCause();
+        if (cause == null) {
+            return false;
+        }
+        String message = cause.getMessage();
+        if (message == null) {
+            return false;
+        }
+        String lowerMessage = message.toLowerCase();
+        return lowerMessage.contains("closedchannel") 
+            || lowerMessage.contains("connection")
+            || lowerMessage.contains("timeout")
+            || lowerMessage.contains("refused");
     }
 
     public Channel getChannel(InetSocketAddress inetSocketAddress) {

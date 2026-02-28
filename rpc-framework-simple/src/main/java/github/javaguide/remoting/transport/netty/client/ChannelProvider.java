@@ -44,7 +44,34 @@ public class ChannelProvider {
 
     public void remove(InetSocketAddress inetSocketAddress) {
         String key = inetSocketAddress.toString();
-        channelMap.remove(key);
-        log.info("Channel map size :[{}]", channelMap.size());
+        Channel removed = channelMap.remove(key);
+        if (removed != null) {
+            log.info("Removed channel for [{}], channel map size: [{}]", key, channelMap.size());
+        }
+    }
+
+    public void removeByAddress(String address) {
+        String key = "/" + address;
+        Channel removed = channelMap.remove(key);
+        if (removed != null) {
+            try {
+                removed.close();
+            } catch (Exception e) {
+                log.warn("Failed to close channel for [{}]", key);
+            }
+            log.info("Removed channel for address [{}], channel map size: [{}]", key, channelMap.size());
+        }
+    }
+
+    public void clear() {
+        for (Map.Entry<String, Channel> entry : channelMap.entrySet()) {
+            try {
+                entry.getValue().close();
+            } catch (Exception e) {
+                log.warn("Failed to close channel for [{}]", entry.getKey());
+            }
+        }
+        channelMap.clear();
+        log.info("All channels cleared");
     }
 }

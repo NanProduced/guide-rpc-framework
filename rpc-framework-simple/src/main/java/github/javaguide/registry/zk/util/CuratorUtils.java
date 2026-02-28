@@ -9,10 +9,13 @@ import org.apache.curator.framework.CuratorFrameworkFactory;
 import org.apache.curator.framework.imps.CuratorFrameworkState;
 import org.apache.curator.framework.recipes.cache.PathChildrenCache;
 import org.apache.curator.framework.recipes.cache.PathChildrenCacheListener;
+import org.apache.curator.framework.state.ConnectionState;
+import org.apache.curator.framework.state.ConnectionStateListener;
 import org.apache.curator.retry.ExponentialBackoffRetry;
 import org.apache.zookeeper.CreateMode;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -31,9 +34,13 @@ public final class CuratorUtils {
 
     private static final int BASE_SLEEP_TIME = 1000;
     private static final int MAX_RETRIES = 3;
+    private static final long FAILED_ADDRESS_EXPIRE_MS = 60000;
     public static final String ZK_REGISTER_ROOT_PATH = "/my-rpc";
     private static final Map<String, List<String>> SERVICE_ADDRESS_MAP = new ConcurrentHashMap<>();
+    private static final Map<String, Long> FAILED_ADDRESS_MAP = new ConcurrentHashMap<>();
     private static final Set<String> REGISTERED_PATH_SET = ConcurrentHashMap.newKeySet();
+    private static final Set<String> REGISTERED_WATCHER_SET = ConcurrentHashMap.newKeySet();
+    private static volatile boolean connectionStateListenerRegistered = false;
     private static CuratorFramework zkClient;
     private static final String DEFAULT_ZOOKEEPER_ADDRESS = "127.0.0.1:2181";
 
@@ -64,22 +71,94 @@ public final class CuratorUtils {
      * Gets the children under a node
      *
      * @param rpcServiceName rpc service name eg:github.javaguide.HelloServicetest2version1
-     * @return All child nodes under the specified node
+     * @return All child nodes under the specified node (excluding failed addresses)
      */
     public static List<String> getChildrenNodes(CuratorFramework zkClient, String rpcServiceName) {
-        if (SERVICE_ADDRESS_MAP.containsKey(rpcServiceName)) {
-            return SERVICE_ADDRESS_MAP.get(rpcServiceName);
-        }
-        List<String> result = null;
+        List<String> result;
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
         try {
             result = zkClient.getChildren().forPath(servicePath);
-            SERVICE_ADDRESS_MAP.put(rpcServiceName, result);
+            if (result == null || result.isEmpty()) {
+                SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+                log.warn("Service [{}] has no available nodes, cache cleared", rpcServiceName);
+            } else {
+                SERVICE_ADDRESS_MAP.put(rpcServiceName, result);
+            }
             registerWatcher(rpcServiceName, zkClient);
         } catch (Exception e) {
-            log.error("get children nodes for path [{}] fail", servicePath);
+            SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+            log.error("get children nodes for path [{}] fail, cache cleared", servicePath, e);
+            result = null;
         }
-        return result;
+        return filterAvailableAddresses(result);
+    }
+
+    /**
+     * Mark an address as failed (unavailable)
+     *
+     * @param address the failed address in format "host:port"
+     */
+    public static void markAddressFailed(String address) {
+        if (address == null || address.isEmpty()) {
+            return;
+        }
+        FAILED_ADDRESS_MAP.put(address, System.currentTimeMillis());
+        log.warn("Address [{}] marked as failed, will be excluded from service discovery", address);
+    }
+
+    /**
+     * Check if an address is marked as failed
+     *
+     * @param address the address to check
+     * @return true if the address is in failed state and not expired
+     */
+    public static boolean isAddressFailed(String address) {
+        if (address == null || address.isEmpty()) {
+            return false;
+        }
+        Long failedTime = FAILED_ADDRESS_MAP.get(address);
+        if (failedTime == null) {
+            return false;
+        }
+        if (System.currentTimeMillis() - failedTime > FAILED_ADDRESS_EXPIRE_MS) {
+            FAILED_ADDRESS_MAP.remove(address);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Remove address from failed list (when connection succeeds)
+     *
+     * @param address the address to remove from failed list
+     */
+    public static void clearFailedAddress(String address) {
+        if (address != null) {
+            FAILED_ADDRESS_MAP.remove(address);
+        }
+    }
+
+    /**
+     * Filter out failed addresses from the list
+     *
+     * @param addresses original address list
+     * @return filtered list excluding failed addresses
+     */
+    private static List<String> filterAvailableAddresses(List<String> addresses) {
+        if (addresses == null || addresses.isEmpty()) {
+            return addresses;
+        }
+        List<String> available = new ArrayList<>();
+        for (String addr : addresses) {
+            if (!isAddressFailed(addr)) {
+                available.add(addr);
+            }
+        }
+        if (available.isEmpty() && !addresses.isEmpty()) {
+            log.warn("All addresses are marked as failed, returning original list for retry");
+            return addresses;
+        }
+        return available;
     }
 
     /**
@@ -113,6 +192,7 @@ public final class CuratorUtils {
                 .connectString(zookeeperAddress)
                 .retryPolicy(retryPolicy)
                 .build();
+        registerConnectionStateListener(zkClient);
         zkClient.start();
         try {
             // wait 30s until connect to the zookeeper
@@ -125,6 +205,23 @@ public final class CuratorUtils {
         return zkClient;
     }
 
+    private static void registerConnectionStateListener(CuratorFramework client) {
+        if (connectionStateListenerRegistered) {
+            return;
+        }
+        ConnectionStateListener connectionStateListener = (curatorFramework, newState) -> {
+            if (newState == ConnectionState.LOST || newState == ConnectionState.SUSPENDED) {
+                log.warn("ZooKeeper connection {} detected, clearing service cache", newState);
+                SERVICE_ADDRESS_MAP.clear();
+                REGISTERED_WATCHER_SET.clear();
+            } else if (newState == ConnectionState.RECONNECTED) {
+                log.info("ZooKeeper reconnected, service cache will be refreshed on next request");
+            }
+        };
+        client.getConnectionStateListenable().addListener(connectionStateListener);
+        connectionStateListenerRegistered = true;
+    }
+
     /**
      * Registers to listen for changes to the specified node
      *
@@ -132,13 +229,23 @@ public final class CuratorUtils {
      */
     private static void registerWatcher(String rpcServiceName, CuratorFramework zkClient) throws Exception {
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
+        if (REGISTERED_WATCHER_SET.contains(servicePath)) {
+            return;
+        }
         PathChildrenCache pathChildrenCache = new PathChildrenCache(zkClient, servicePath, true);
         PathChildrenCacheListener pathChildrenCacheListener = (curatorFramework, pathChildrenCacheEvent) -> {
             List<String> serviceAddresses = curatorFramework.getChildren().forPath(servicePath);
-            SERVICE_ADDRESS_MAP.put(rpcServiceName, serviceAddresses);
+            if (serviceAddresses == null || serviceAddresses.isEmpty()) {
+                SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+                log.warn("Service [{}] nodes removed, cache cleared", rpcServiceName);
+            } else {
+                SERVICE_ADDRESS_MAP.put(rpcServiceName, serviceAddresses);
+                log.info("Service [{}] nodes updated: {}", rpcServiceName, serviceAddresses);
+            }
         };
         pathChildrenCache.getListenable().addListener(pathChildrenCacheListener);
         pathChildrenCache.start();
+        REGISTERED_WATCHER_SET.add(servicePath);
     }
     /**
      * 创建临时结点
